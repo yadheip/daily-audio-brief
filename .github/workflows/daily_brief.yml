@@ -23,7 +23,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install feedparser google-genai edge-tts
+          pip install --upgrade feedparser google-genai edge-tts
 
       - name: Generate audio and RSS feed
         env:
