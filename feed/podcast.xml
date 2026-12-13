@@ -1,0 +1,16 @@
+<?xml version='1.0' encoding='utf-8'?>
+<rss xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" version="2.0">
+  <channel>
+    <title>Personal Daily Brief</title>
+    <link>https://yadheip.github.io/daily-audio-brief</link>
+    <description>Automated daily headline summary</description>
+    <language>en-us</language>
+    <lastBuildDate>Sun, 13 Dec 2026 16:02:58 +0000</lastBuildDate>
+    <item>
+      <title>Daily Brief - Dec 13, 2026</title>
+      <pubDate>Sun, 13 Dec 2026 16:02:58 +0000</pubDate>
+      <guid isPermaLink="false">daily-brief-20261213</guid>
+      <enclosure url="https://yadheip.github.io/daily-audio-brief/episodes/latest.mp3" length="889488" type="audio/mpeg" />
+    </item>
+  </channel>
+</rss>
