@@ -93,23 +93,46 @@ def summarize_for_audio(items: list[str]) -> str:
     return (response.text or "").strip()
 
 
+import time
+
+VOICES = [
+    "en-US-AndrewNeural",
+    "en-US-ChristopherNeural",
+    "en-US-AriaNeural",
+]
+
+
 def synthesize_mp3(script_text: str, out_file: Path) -> None:
     out_file.parent.mkdir(parents=True, exist_ok=True)
     txt_file = out_file.with_suffix(".txt")
     txt_file.write_text(script_text, encoding="utf-8")
-    subprocess.run(
-        [
-            "edge-tts",
-            "--voice",
-            VOICE,
-            "--file",
-            str(txt_file),
-            "--write-media",
-            str(out_file),
-        ],
-        check=True,
-    )
-    txt_file.unlink(missing_ok=True)
+
+    try:
+        last_err = None
+        for voice in VOICES:
+            for attempt in range(1, 4):
+                try:
+                    subprocess.run(
+                        [
+                            "edge-tts",
+                            "--voice",
+                            voice,
+                            "--file",
+                            str(txt_file),
+                            "--write-media",
+                            str(out_file),
+                        ],
+                        check=True,
+                    )
+                    if out_file.exists() and out_file.stat().st_size > 0:
+                        return
+                except subprocess.CalledProcessError as exc:
+                    last_err = exc
+                    print(f"Warning: edge-tts failed (voice={voice}, attempt={attempt}), retrying...")
+                    time.sleep(3 * attempt)
+        raise RuntimeError(f"All edge-tts attempts failed: {last_err}")
+    finally:
+        txt_file.unlink(missing_ok=True)
 
 
 def write_rss_feed(mp3_file: Path) -> None:
