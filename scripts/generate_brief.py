@@ -220,8 +220,9 @@ def main() -> None:
     script_text = summarize_for_audio(items)
     if not script_text:
         raise RuntimeError("Empty summary returned by Gemini.")
-    date_slug = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
-    mp3_path = EPISODES_DIR / f"brief-{date_slug}.mp3"
+    now_dt = datetime.datetime.now(datetime.timezone.utc)
+    timestamp_slug = now_dt.strftime("%Y-%m-%d-%H%M%S")
+    mp3_path = EPISODES_DIR / f"brief-{timestamp_slug}.mp3"
     synthesize_mp3(script_text, mp3_path)
     write_rss_feed(mp3_path)
 
