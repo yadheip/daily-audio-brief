@@ -40,6 +40,17 @@ def is_recent(entry) -> bool:
     dt = datetime.datetime(*published[:6], tzinfo=datetime.timezone.utc)
     return dt >= cutoff
 
+INCLUDE_KEYWORDS = []  # e.g. ["climate", "grid", "semiconductor"] — leave empty to allow all
+EXCLUDE_KEYWORDS = ["sponsored"]
+
+
+def matches_filters(text: str) -> bool:
+    lowered = text.lower()
+    if any(word.lower() in lowered for word in EXCLUDE_KEYWORDS):
+        return False
+    if INCLUDE_KEYWORDS and not any(word.lower() in lowered for word in INCLUDE_KEYWORDS):
+        return False
+    return True
 
 def collect_items() -> list[str]:
     lines = []
