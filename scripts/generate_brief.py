@@ -14,6 +14,8 @@ RSS_FEEDS = [
     "https://www.theverge.com/rss/index.xml",
     "https://feeds.npr.org/500005/podcast.xml",
     "https://unbiasedheadlines.com/podcasts.rss",
+    "https://feed.podbean.com/dailyworldbrief/feed.xml",
+    "https://www.democracynow.org/podcast.xml",
 ]
 
 MAX_ITEMS_PER_FEED = 6
