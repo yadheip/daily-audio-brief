@@ -1,8 +1,8 @@
-
 import datetime
 import email.utils
 import os
 import subprocess
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -15,21 +15,28 @@ RSS_FEEDS = [
     "https://feeds.npr.org/500005/podcast.xml",
     "https://unbiasedheadlines.com/podcasts.rss",
     "https://feed.podbean.com/dailyworldbrief/feed.xml",
-    "https://www.democracynow.org/podcast.xml",
 ]
 
-MAX_ITEMS_PER_FEED = 6
-MAX_AGE_HOURS = 30
-VOICE = "en-US-AndrewNeural"
+INCLUDE_KEYWORDS = []
+EXCLUDE_KEYWORDS = ["sponsored", "roundup", "deal", "coupon"]
+
+MAX_ITEMS_PER_FEED = 12
+MAX_AGE_HOURS = 36
+KEEP_DAYS = 2
+VOICES = [
+    "en-US-AndrewNeural",
+    "en-US-ChristopherNeural",
+    "en-US-AriaNeural",
+]
 
 ROOT = Path(__file__).resolve().parent.parent
 EPISODES_DIR = ROOT / "episodes"
-FEED_PATH = ROOT / "feed" / "podcast.xml"
-MP3_PATH = EPISODES_DIR / "latest.mp3"
+FEED_DIR = ROOT / "feed"
 
-# Set this to your GitHub Pages base URL, e.g.:
-# https://<username>.github.io/<repo-name>
 PAGES_BASE_URL = os.environ.get("PAGES_BASE_URL", "").rstrip("/")
+FEED_TOKEN = os.environ.get("FEED_TOKEN", "").strip()
+FEED_FILENAME = f"podcast-{FEED_TOKEN}.xml" if FEED_TOKEN else "podcast.xml"
+FEED_PATH = FEED_DIR / FEED_FILENAME
 
 
 def is_recent(entry) -> bool:
@@ -40,9 +47,6 @@ def is_recent(entry) -> bool:
     dt = datetime.datetime(*published[:6], tzinfo=datetime.timezone.utc)
     return dt >= cutoff
 
-INCLUDE_KEYWORDS = []  # e.g. ["climate", "grid", "semiconductor"] — leave empty to allow all
-EXCLUDE_KEYWORDS = ["sponsored"]
-
 
 def matches_filters(text: str) -> bool:
     lowered = text.lower()
@@ -51,6 +55,7 @@ def matches_filters(text: str) -> bool:
     if INCLUDE_KEYWORDS and not any(word.lower() in lowered for word in INCLUDE_KEYWORDS):
         return False
     return True
+
 
 def collect_items() -> list[str]:
     lines = []
@@ -68,7 +73,7 @@ def collect_items() -> list[str]:
                 title = (entry.get("title") or "").strip()
                 summary = (entry.get("summary") or "").strip()
                 if title and matches_filters(f"{title} {summary}"):
-                    lines.append(f"[{source}] {title}: {summary[:260]}")
+                    lines.append(f"[{source}] {title}: {summary[:500]}")
                     count += 1
                     if count >= MAX_ITEMS_PER_FEED:
                         break
@@ -76,14 +81,15 @@ def collect_items() -> list[str]:
             print(f"Warning: skipping feed {url} due to error: {exc}")
     return lines
 
+
 def summarize_for_audio(items: list[str]) -> str:
     client = genai.Client()
     prompt = (
-        "Write a concise 3 to 4 minute spoken news briefing (roughly 450 to 600 words)"
-        "The 3 to 4 minute limit can be exceeded up to a max of 15 minutes only if no filler words, repeated headlines, or advertisment segments are spoken"
-        "from these recent items. Use natural spoken sentences only—no bullet points, "
-        "asterisks, markdown, URLs, or 'welcome back' filler. Group related items smoothly "
-        "and end with a brief sign-off.\n\n"
+        "Write a thorough, well-paced 15-minute spoken news briefing (roughly 1,950 to 2,200 words) "
+        "based on the provided items. Group stories logically by topic or theme, explain key context, "
+        "background, and implications for each item rather than rushing through one-liners, and do not "
+        "invent facts beyond the provided items. Use natural spoken sentences only—no bullet points, "
+        "asterisks, markdown, brackets, URLs, or repetitive filler. End with a brief sign-off.\n\n"
         + "\n".join(items)
     )
     response = client.models.generate_content(
@@ -91,15 +97,6 @@ def summarize_for_audio(items: list[str]) -> str:
         contents=prompt,
     )
     return (response.text or "").strip()
-
-
-import time
-
-VOICES = [
-    "en-US-AndrewNeural",
-    "en-US-ChristopherNeural",
-    "en-US-AriaNeural",
-]
 
 
 def synthesize_mp3(script_text: str, out_file: Path) -> None:
@@ -135,23 +132,21 @@ def synthesize_mp3(script_text: str, out_file: Path) -> None:
         txt_file.unlink(missing_ok=True)
 
 
-def write_rss_feed(mp3_file: Path) -> None:
-    FEED_PATH.parent.mkdir(parents=True, exist_ok=True)
-    now_dt = datetime.datetime.now(datetime.timezone.utc)
+def cleanup_old_mp3s(keep_files: set[str]) -> None:
+    if not EPISODES_DIR.exists():
+        return
+    for mp3 in EPISODES_DIR.glob("*.mp3"):
+        if mp3.name not in keep_files:
+            mp3.unlink(missing_ok=True)
+
+
+def build_item_element(mp3_file: Path, now_dt: datetime.datetime) -> ET.Element:
     pub_date = email.utils.format_datetime(now_dt)
-    guid = f"daily-brief-{now_dt.strftime('%Y%m%d')}"
+    guid = f"daily-brief-{now_dt.strftime('%Y-%m-%d-%H%M%S')}"
     audio_url = f"{PAGES_BASE_URL}/episodes/{mp3_file.name}"
     file_size = str(mp3_file.stat().st_size)
 
-    rss = ET.Element("rss", version="2.0", attrib={"xmlns:itunes": "http://www.itunes.com/dtds/podcast-1.0.dtd"})
-    channel = ET.SubElement(rss, "channel")
-    ET.SubElement(channel, "title").text = "Personal Daily Brief"
-    ET.SubElement(channel, "link").text = PAGES_BASE_URL or "https://example.com"
-    ET.SubElement(channel, "description").text = "Automated daily headline summary"
-    ET.SubElement(channel, "language").text = "en-us"
-    ET.SubElement(channel, "lastBuildDate").text = pub_date
-
-    item = ET.SubElement(channel, "item")
+    item = ET.Element("item")
     ET.SubElement(item, "title").text = f"Daily Brief - {now_dt.strftime('%b %d, %Y')}"
     ET.SubElement(item, "pubDate").text = pub_date
     ET.SubElement(item, "guid", isPermaLink="false").text = guid
@@ -162,6 +157,55 @@ def write_rss_feed(mp3_file: Path) -> None:
         length=file_size,
         type="audio/mpeg",
     )
+    return item
+
+
+def write_rss_feed(mp3_file: Path) -> None:
+    FEED_PATH.parent.mkdir(parents=True, exist_ok=True)
+    now_dt = datetime.datetime.now(datetime.timezone.utc)
+    pub_date = email.utils.format_datetime(now_dt)
+
+    existing_items: list[ET.Element] = []
+    if FEED_PATH.exists():
+        try:
+            old_tree = ET.parse(FEED_PATH)
+            old_channel = old_tree.getroot().find("channel")
+            if old_channel is not None:
+                for old_item in old_channel.findall("item"):
+                    enclosure = old_item.find("enclosure")
+                    enc_url = enclosure.attrib.get("url", "") if enclosure is not None else ""
+                    if not enc_url.endswith(f"/episodes/{mp3_file.name}"):
+                        existing_items.append(old_item)
+        except ET.ParseError:
+            pass
+
+    new_item = build_item_element(mp3_file, now_dt)
+    kept_items = [new_item] + existing_items[: max(KEEP_DAYS - 1, 0)]
+
+    keep_mp3_names = {mp3_file.name}
+    for it in kept_items:
+        enc = it.find("enclosure")
+        if enc is not None:
+            url = enc.attrib.get("url", "")
+            if "/episodes/" in url:
+                keep_mp3_names.add(url.rsplit("/episodes/", 1)[-1])
+
+    cleanup_old_mp3s(keep_mp3_names)
+
+    rss = ET.Element(
+        "rss",
+        version="2.0",
+        attrib={"xmlns:itunes": "http://www.itunes.com/dtds/podcast-1.0.dtd"},
+    )
+    channel = ET.SubElement(rss, "channel")
+    ET.SubElement(channel, "title").text = "Personal Daily Brief"
+    ET.SubElement(channel, "link").text = PAGES_BASE_URL or "https://example.com"
+    ET.SubElement(channel, "description").text = "Automated daily headline summary"
+    ET.SubElement(channel, "language").text = "en-us"
+    ET.SubElement(channel, "lastBuildDate").text = pub_date
+
+    for it in kept_items:
+        channel.append(it)
 
     tree = ET.ElementTree(rss)
     ET.indent(tree, space="  ")
@@ -175,8 +219,10 @@ def main() -> None:
     script_text = summarize_for_audio(items)
     if not script_text:
         raise RuntimeError("Empty summary returned by Gemini.")
-    synthesize_mp3(script_text, MP3_PATH)
-    write_rss_feed(MP3_PATH)
+    date_slug = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    mp3_path = EPISODES_DIR / f"brief-{date_slug}.mp3"
+    synthesize_mp3(script_text, mp3_path)
+    write_rss_feed(mp3_path)
 
 
 if __name__ == "__main__":
