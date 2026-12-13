@@ -85,11 +85,10 @@ def collect_items() -> list[str]:
 def summarize_for_audio(items: list[str]) -> str:
     client = genai.Client()
     prompt = (
-        "Write a thorough, well-paced 15-minute spoken news briefing (roughly 1,950 to 2,200 words) "
-        "based on the provided items. Group stories logically by topic or theme, explain key context, "
-        "background, and implications for each item rather than rushing through one-liners, and do not "
-        "invent facts beyond the provided items. Use natural spoken sentences only—no bullet points, "
-        "asterisks, markdown, brackets, URLs, or repetitive filler. End with a brief sign-off.\n\n"
+        "Write a concise 3 to 4 minute spoken news briefing (roughly 450 to 600 words) you may exceed the 3 to 4 minute limit up to a maximum of 15 minutes only if there are no fillers, sponsors or repeats in the headlines"
+        "from these recent items. Use natural spoken sentences only—no bullet points, "
+        "asterisks, markdown, URLs, or 'welcome back' filler. Group related items smoothly "
+        "and end with a brief sign-off"
         + "\n".join(items)
     )
     response = client.models.generate_content(
