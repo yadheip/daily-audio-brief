@@ -12,6 +12,8 @@ from google import genai
 RSS_FEEDS = [
     "https://feeds.npr.org/1001/rss.xml",
     "https://www.theverge.com/rss/index.xml",
+    "https://feeds.npr.org/500005/podcast.xml",
+    "https://unbiasedheadlines.com/podcasts.rss",
 ]
 
 MAX_ITEMS_PER_FEED = 6
@@ -40,21 +42,26 @@ def is_recent(entry) -> bool:
 def collect_items() -> list[str]:
     lines = []
     for url in RSS_FEEDS:
-        parsed = feedparser.parse(url)
-        source = parsed.feed.get("title", url)
-        count = 0
-        for entry in parsed.entries:
-            if not is_recent(entry):
+        try:
+            parsed = feedparser.parse(url)
+            if getattr(parsed, "bozo", 0) and not parsed.entries:
+                print(f"Warning: feed parse issue for {url}: {parsed.get('bozo_exception')}")
                 continue
-            title = (entry.get("title") or "").strip()
-            summary = (entry.get("summary") or "").strip()
-            if title:
-                lines.append(f"[{source}] {title}: {summary[:260]}")
-                count += 1
-                if count >= MAX_ITEMS_PER_FEED:
-                    break
+            source = parsed.feed.get("title") or url
+            count = 0
+            for entry in parsed.entries:
+                if not is_recent(entry):
+                    continue
+                title = (entry.get("title") or "").strip()
+                summary = (entry.get("summary") or "").strip()
+                if title and matches_filters(f"{title} {summary}"):
+                    lines.append(f"[{source}] {title}: {summary[:260]}")
+                    count += 1
+                    if count >= MAX_ITEMS_PER_FEED:
+                        break
+        except Exception as exc:
+            print(f"Warning: skipping feed {url} due to error: {exc}")
     return lines
-
 
 def summarize_for_audio(items: list[str]) -> str:
     client = genai.Client()
