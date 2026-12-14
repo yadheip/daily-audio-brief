@@ -18,7 +18,7 @@ RSS_FEEDS = [
 ]
 
 INCLUDE_KEYWORDS = []
-EXCLUDE_KEYWORDS = ["sponsored", "roundup", "deal", "coupon"]
+EXCLUDE_KEYWORDS = ["sponsored"]
 
 MAX_ITEMS_PER_FEED = 12
 MAX_AGE_HOURS = 36
@@ -85,7 +85,7 @@ def collect_items() -> list[str]:
 def summarize_for_audio(items: list[str]) -> str:
     client = genai.Client()
     prompt = (
-        "Write a concise 3 to 4 minute spoken news briefing (roughly 450 to 600 words) you may exceed the 3 to 4 minute limit up to a maximum of 15 minutes only if there are no fillers, sponsors or repeats in the headlines"
+        "Write a concise 3 to 4 minute spoken news briefing (roughly 450 to 600 words) "
         "you may exceed the 3 to 4 minute limit up to a maximum of 15 minutes only if there are no fillers, sponsors or repeats in the headlines"
         "Keep the intro short and quick and match the speech cadence to traditional morning news outlets"
         "from these recent items. Use natural spoken sentences only—no bullet points, "
