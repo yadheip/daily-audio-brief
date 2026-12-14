@@ -2,7 +2,7 @@ name: Daily Audio Brief
 
 on:
   schedule:
-    - cron: "20 12 * * *"
+    - cron: "30 12 * * *"
   workflow_dispatch:
 
 permissions:
