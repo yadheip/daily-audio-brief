@@ -5,18 +5,18 @@
     <link>https://yadheip.github.io/daily-audio-brief</link>
     <description>Automated daily headline summary</description>
     <language>en-us</language>
-    <lastBuildDate>Tue, 15 Dec 2026 12:57:12 +0000</lastBuildDate>
+    <lastBuildDate>Wed, 16 Dec 2026 12:05:03 +0000</lastBuildDate>
+    <item>
+      <title>Daily Brief - Dec 16, 2026</title>
+      <pubDate>Wed, 16 Dec 2026 12:05:03 +0000</pubDate>
+      <guid isPermaLink="false">daily-brief-2026-12-16-120503</guid>
+      <enclosure url="https://yadheip.github.io/daily-audio-brief/episodes/brief-2026-12-16-120229.mp3" length="1313712" type="audio/mpeg" />
+    </item>
     <item>
       <title>Daily Brief - Dec 15, 2026</title>
       <pubDate>Tue, 15 Dec 2026 12:57:12 +0000</pubDate>
       <guid isPermaLink="false">daily-brief-2026-12-15-125712</guid>
       <enclosure url="https://yadheip.github.io/daily-audio-brief/episodes/brief-2026-12-15-125417.mp3" length="1834704" type="audio/mpeg" />
-    </item>
-    <item>
-      <title>Daily Brief - Dec 14, 2026</title>
-      <pubDate>Mon, 14 Dec 2026 15:28:19 +0000</pubDate>
-      <guid isPermaLink="false">daily-brief-2026-12-14-152819</guid>
-      <enclosure url="https://yadheip.github.io/daily-audio-brief/episodes/brief-2026-12-14-152649.mp3" length="1214352" type="audio/mpeg" />
     </item>
   </channel>
 </rss>
