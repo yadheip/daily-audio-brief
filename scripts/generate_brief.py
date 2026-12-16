@@ -86,6 +86,7 @@ def summarize_for_audio(items: list[str]) -> str:
     client = genai.Client()
     prompt = (
         "Write a concise 10 to 15 minute spoken news briefing"
+        "Make sure to touch on each npr news now headline"
         "make sure here are no fillers, sponsors or repeats in the headlines"
         "Keep the intro short and quick and match the speech cadence to traditional morning news outlets"
         "from these recent items. Use natural spoken sentences only—no bullet points, "
