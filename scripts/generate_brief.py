@@ -85,7 +85,7 @@ def collect_items() -> list[str]:
 def summarize_for_audio(items: list[str]) -> str:
     client = genai.Client()
     prompt = (
-        "Write a concise 10 to 15 minute spoken news briefing (1800 to 2100 words)"
+        "State only date not day Write a concise 10 to 15 minute spoken news briefing (1800 to 2100 words)"
         "Ensure focus on politics worldwide and economics"
         "make sure here are no fillers, sponsors or repeats in the headlines"
         "Keep the intro short and quick and match the speech cadence to traditional morning news outlets"
