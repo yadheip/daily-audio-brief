@@ -5,6 +5,7 @@ import subprocess
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import feedparser
 from google import genai
@@ -81,11 +82,12 @@ def collect_items() -> list[str]:
             print(f"Warning: skipping feed {url} due to error: {exc}")
     return lines
 
-
 def summarize_for_audio(items: list[str]) -> str:
+    today_est = datetime.datetime.now(ZoneInfo("America/New_York")).strftime("%A, %B %d, %Y")
     client = genai.Client()
     prompt = (
-        "State only date not day Write a concise 10 to 15 minute spoken news briefing (1800 to 2100 words)"
+        f"Today is {today_est}. Open the briefing by greeting the listener with this exact day and date.\n\n"
+        "Write a concise 10 to 15 minute spoken news briefing (1800 to 2100 words)"
         "Ensure focus on politics worldwide and economics"
         "make sure here are no fillers, sponsors or repeats in the headlines"
         "Keep the intro short and quick and match the speech cadence to traditional morning news outlets"
@@ -99,7 +101,6 @@ def summarize_for_audio(items: list[str]) -> str:
         contents=prompt,
     )
     return (response.text or "").strip()
-
 
 def synthesize_mp3(script_text: str, out_file: Path) -> None:
     out_file.parent.mkdir(parents=True, exist_ok=True)
