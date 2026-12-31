@@ -1,0 +1,542 @@
+import datetime
+import email.utils
+import hashlib
+import json
+import os
+import re
+import subprocess
+import tempfile
+import time
+import urllib.request
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import feedparser
+from google import genai
+
+RSS_FEEDS = [
+    "https://feeds.npr.org/1001/rss.xml",
+    "https://www.theverge.com/rss/index.xml",
+    "https://feeds.npr.org/500005/podcast.xml",
+    "https://unbiasedheadlines.com/podcasts.rss",
+    "https://feed.podbean.com/dailyworldbrief/feed.xml",
+]
+
+PODCAST_TRANSCRIPT_FEEDS = {
+    "https://feeds.npr.org/500005/podcast.xml",
+    "https://unbiasedheadlines.com/podcasts.rss",
+    "https://feed.podbean.com/dailyworldbrief/feed.xml",
+}
+
+MAX_TRANSCRIPTS_PER_FEED = {
+    "https://feeds.npr.org/500005/podcast.xml": 24,
+    "https://unbiasedheadlines.com/podcasts.rss": 12,
+    "https://feed.podbean.com/dailyworldbrief/feed.xml": 12,
+}
+
+INCLUDE_KEYWORDS = []
+EXCLUDE_KEYWORDS = ["sponsored"]
+
+MAX_ITEMS_PER_FEED = 12
+MAX_AGE_HOURS = 24
+KEEP_DAYS = 2
+MAX_TRANSCRIPT_CHARS = 5000
+VOICES = [
+    "en-US-AndrewNeural",
+    "en-US-ChristopherNeural",
+    "en-US-AriaNeural",
+]
+
+PODCAST_NS = "https://podcastindex.org/namespace/1.0"
+TRANSCRIPT_MIME_TYPES = (
+    "text/plain",
+    "text/vtt",
+    "application/x-subrip",
+    "application/srt",
+    "text/html",
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+EPISODES_DIR = ROOT / "episodes"
+FEED_DIR = ROOT / "feed"
+CACHE_DIR = ROOT / ".cache"
+TRANSCRIPTS_DIR = CACHE_DIR / "transcripts"
+MANIFEST_PATH = CACHE_DIR / "manifest.json"
+
+PAGES_BASE_URL = os.environ.get("PAGES_BASE_URL", "").rstrip("/")
+FEED_TOKEN = os.environ.get("FEED_TOKEN", "").strip()
+FEED_FILENAME = f"podcast-{FEED_TOKEN}.xml" if FEED_TOKEN else "podcast.xml"
+FEED_PATH = FEED_DIR / FEED_FILENAME
+
+TRANSCRIBE_MODEL = os.environ.get("GEMINI_TRANSCRIBE_MODEL", "gemini-3.5-flash-lite")
+SUMMARY_MODEL = os.environ.get("GEMINI_SUMMARY_MODEL", "gemini-3.5-flash-lite")
+ALLOW_AUDIO_FALLBACK = os.environ.get("ALLOW_AUDIO_FALLBACK", "true").lower() in ("1", "true", "yes")
+
+HTTP_HEADERS = {"User-Agent": "yadheip-daily-audio-brief/1.0"}
+
+
+def log(msg: str) -> None:
+    ts = datetime.datetime.now(ZoneInfo("America/New_York")).strftime("%H:%M:%S")
+    print(f"[{ts} EST] {msg}", flush=True)
+
+
+def is_recent(entry, now_dt: datetime.datetime) -> bool:
+    cutoff = now_dt - datetime.timedelta(hours=MAX_AGE_HOURS)
+    published = entry.get("published_parsed") or entry.get("updated_parsed")
+    if not published:
+        return True
+    dt = datetime.datetime(*published[:6], tzinfo=datetime.timezone.utc)
+    return dt >= cutoff
+
+
+def matches_filters(text: str) -> bool:
+    lowered = text.lower()
+    if any(word.lower() in lowered for word in EXCLUDE_KEYWORDS):
+        return False
+    if INCLUDE_KEYWORDS and not any(word.lower() in lowered for word in INCLUDE_KEYWORDS):
+        return False
+    return True
+
+
+def _get_enclosure_url(entry) -> str | None:
+    for enc in entry.get("enclosures", []):
+        href = enc.get("href") or enc.get("url")
+        if href:
+            return href
+    for link in entry.get("links", []):
+        if link.get("rel") == "enclosure" and link.get("href"):
+            return link["href"]
+    return None
+
+
+def _episode_key(feed_url: str, entry, audio_url: str | None) -> str:
+    raw = (
+        entry.get("id")
+        or entry.get("guid")
+        or audio_url
+        or f"{entry.get('title', '')}|{entry.get('published', '')}"
+    )
+    return hashlib.sha256(f"{feed_url}::{raw}".encode("utf-8")).hexdigest()[:16]
+
+
+def _fetch_bytes(url: str, timeout: int = 30) -> bytes:
+    req = urllib.request.Request(url, headers=HTTP_HEADERS)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def clean_transcript_text(raw: str, mime_type: str = "") -> str:
+    text = raw
+    if "vtt" in mime_type or text.lstrip().startswith("WEBVTT"):
+        text = re.sub(r"^WEBVTT.*?\n\n", "", text, flags=re.S)
+        text = re.sub(r"(?m)^\d{2}:\d{2}(?::\d{2})?\.\d{3}\s+-->\s+.*$", "", text)
+        text = re.sub(r"<[^>]+>", "", text)
+    elif "srt" in mime_type or "subrip" in mime_type:
+        text = re.sub(r"(?m)^\d+\s*$", "", text)
+        text = re.sub(r"(?m)^\d{2}:\d{2}:\d{2},\d{3}\s+-->\s+.*$", "", text)
+    elif "html" in mime_type or "<html" in text[:200].lower():
+        text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", text, flags=re.S | re.I)
+        text = re.sub(r"<[^>]+>", " ", text)
+
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in text.splitlines()]
+    lines = [ln for ln in lines if ln]
+    return "\n".join(lines)
+
+
+def _extract_feed_transcripts(feed_url: str) -> dict[str, list[tuple[str, str]]]:
+    by_key: dict[str, list[tuple[str, str]]] = {}
+    try:
+        root = ET.fromstring(_fetch_bytes(feed_url, timeout=20))
+    except Exception as exc:
+        log(f"Transcript XML parse skipped for {feed_url}: {exc}")
+        return by_key
+
+    for item in root.findall(".//item"):
+        guid = (item.findtext("guid") or "").strip()
+        enc = item.find("enclosure")
+        enc_url = (enc.attrib.get("url", "") if enc is not None else "").strip()
+        keys = [k for k in (guid, enc_url) if k]
+        if not keys:
+            continue
+
+        found: list[tuple[str, str]] = []
+        for elem in item.iter(f"{{{PODCAST_NS}}}transcript"):
+            url = (elem.attrib.get("url") or "").strip()
+            mime = (elem.attrib.get("type") or "").lower().strip()
+            if url:
+                found.append((url, mime))
+        if found:
+            for k in keys:
+                by_key[k] = found
+    return by_key
+
+
+def _transcribe_audio_fallback(client: genai.Client, audio_url: str, title: str) -> str:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        mp3_path = Path(tmp_dir) / "episode.mp3"
+        mp3_path.write_bytes(_fetch_bytes(audio_url, timeout=90))
+
+        uploaded = client.files.upload(file=str(mp3_path))
+        try:
+            last_err = None
+            for attempt in range(1, 4):
+                try:
+                    response = client.models.generate_content(
+                        model=TRANSCRIBE_MODEL,
+                        contents=[
+                            uploaded,
+                            "Transcribe this news podcast accurately as plain text with no timestamps, speaker labels, or filler.",
+                        ],
+                    )
+                    return clean_transcript_text(response.text or "", "text/plain")
+                except Exception as exc:
+                    last_err = exc
+                    log(
+                        f"Warning: transcribe attempt {attempt}/3 failed for '{title}' "
+                        f"({audio_url}): {exc}"
+                    )
+                    time.sleep(5 * attempt)
+            raise RuntimeError(f"All transcribe attempts failed: {last_err}")
+        finally:
+            try:
+                client.files.delete(name=uploaded.name)
+            except Exception:
+                pass
+
+
+def _load_manifest() -> dict[str, dict]:
+    if not MANIFEST_PATH.exists():
+        return {}
+    try:
+        return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _prune_transcript_cache(manifest: dict[str, dict], now_dt: datetime.datetime) -> None:
+    TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+    cutoff = now_dt - datetime.timedelta(days=KEEP_DAYS)
+    kept_files: set[str] = set()
+    removed = 0
+
+    for key, meta in list(manifest.items()):
+        try:
+            cached_dt = datetime.datetime.fromisoformat(meta.get("cached_at", ""))
+        except Exception:
+            cached_dt = now_dt
+        filename = meta.get("file", "")
+        if cached_dt < cutoff:
+            if filename:
+                (TRANSCRIPTS_DIR / filename).unlink(missing_ok=True)
+            del manifest[key]
+            removed += 1
+        elif filename:
+            kept_files.add(filename)
+
+    for txt in TRANSCRIPTS_DIR.glob("*.txt"):
+        if txt.name not in kept_files:
+            txt.unlink(missing_ok=True)
+            removed += 1
+
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    MANIFEST_PATH.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    log(f"Cache pruned: {len(kept_files)} kept, {removed} removed.")
+
+
+def _resolve_podcast_transcript(
+    feed_url: str,
+    entry,
+    episode_key: str,
+    audio_url: str | None,
+    xml_transcripts: dict[str, list[tuple[str, str]]],
+    manifest: dict[str, dict],
+    now_dt: datetime.datetime,
+    genai_client: genai.Client | None,
+) -> tuple[str, str] | None:
+    TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+    txt_path = TRANSCRIPTS_DIR / f"{episode_key}.txt"
+    title = (entry.get("title") or "Untitled").strip()
+
+    if txt_path.exists():
+        text = txt_path.read_text(encoding="utf-8")
+        manifest[episode_key] = {
+            "feed_url": feed_url,
+            "title": title,
+            "cached_at": now_dt.isoformat(),
+            "source_mode": "cache",
+            "file": txt_path.name,
+        }
+        log(f"Transcript hit [cache]: '{title}' ({episode_key})")
+        return text, "cache"
+
+    candidates = xml_transcripts.get((entry.get("id") or "").strip(), []) or xml_transcripts.get(
+        (audio_url or "").strip(), []
+    )
+    for t_url, mime in candidates:
+        if not mime or any(t in mime for t in TRANSCRIPT_MIME_TYPES):
+            try:
+                raw = _fetch_bytes(t_url, timeout=30).decode("utf-8", errors="replace")
+                cleaned = clean_transcript_text(raw, mime)
+                if len(cleaned) > 100:
+                    txt_path.write_text(cleaned, encoding="utf-8")
+                    manifest[episode_key] = {
+                        "feed_url": feed_url,
+                        "title": title,
+                        "cached_at": now_dt.isoformat(),
+                        "source_mode": "feed-transcript",
+                        "file": txt_path.name,
+                    }
+                    log(f"Transcript hit [feed-transcript]: '{title}' ({episode_key})")
+                    return cleaned, "feed-transcript"
+            except Exception as exc:
+                log(f"Warning: feed transcript fetch failed for '{title}' ({t_url}): {exc}")
+                continue
+
+    if ALLOW_AUDIO_FALLBACK and audio_url and genai_client is not None:
+        try:
+            transcript = _transcribe_audio_fallback(genai_client, audio_url, title)
+            if transcript:
+                txt_path.write_text(transcript, encoding="utf-8")
+                manifest[episode_key] = {
+                    "feed_url": feed_url,
+                    "title": title,
+                    "cached_at": now_dt.isoformat(),
+                    "source_mode": "audio-transcribed",
+                    "file": txt_path.name,
+                }
+                log(f"Transcript hit [audio-transcribed]: '{title}' ({episode_key})")
+                return transcript, "audio-transcribed"
+        except Exception as exc:
+            log(f"Warning: audio fallback failed for {feed_url} ('{title}'): {exc}")
+    else:
+        log(f"No transcript resolved for '{title}' (fallback={ALLOW_AUDIO_FALLBACK}, audio={bool(audio_url)})")
+
+    return None
+
+
+def collect_items(now_dt: datetime.datetime, genai_client: genai.Client | None = None) -> list[str]:
+    lines = []
+    manifest = _load_manifest()
+
+    for url in RSS_FEEDS:
+        try:
+            parsed = feedparser.parse(url)
+            if getattr(parsed, "bozo", 0) and not parsed.entries:
+                log(f"Warning: feed parse issue for {url}: {parsed.get('bozo_exception')}")
+                continue
+            source = parsed.feed.get("title") or url
+            xml_transcripts = _extract_feed_transcripts(url) if url in PODCAST_TRANSCRIPT_FEEDS else {}
+            seen_episode_keys: set[str] = set()
+            podcast_transcript_count = 0
+            max_podcasts = MAX_TRANSCRIPTS_PER_FEED.get(url, 6)
+            count = 0
+            skipped_age = 0
+            skipped_filter = 0
+            skipped_cap = 0
+
+            for entry in parsed.entries:
+                title = (entry.get("title") or "").strip()
+                summary = (entry.get("summary") or "").strip()
+
+                if not is_recent(entry, now_dt):
+                    skipped_age += 1
+                    continue
+                if not title or not matches_filters(f"{title} {summary}"):
+                    skipped_filter += 1
+                    continue
+
+                if url not in PODCAST_TRANSCRIPT_FEEDS and count >= MAX_ITEMS_PER_FEED:
+                    skipped_cap += 1
+                    continue
+
+                detail = summary[:500]
+                if url in PODCAST_TRANSCRIPT_FEEDS:
+                    if podcast_transcript_count < max_podcasts:
+                        audio_url = _get_enclosure_url(entry)
+                        ep_key = _episode_key(url, entry, audio_url)
+                        if ep_key not in seen_episode_keys:
+                            resolved = _resolve_podcast_transcript(
+                                url, entry, ep_key, audio_url, xml_transcripts, manifest, now_dt, genai_client
+                            )
+                            if resolved:
+                                seen_episode_keys.add(ep_key)
+                                podcast_transcript_count += 1
+                                transcript_text, mode = resolved
+                                detail = f"{detail} | Transcript ({mode}): {transcript_text[:MAX_TRANSCRIPT_CHARS]}"
+                    else:
+                        skipped_cap += 1
+
+                lines.append(f"[{source}] {title}: {detail}")
+                count += 1
+
+            log(
+                f"Feed '{source}' ({url}): {len(parsed.entries)} total, "
+                f"{count} kept, {skipped_age} old (>{MAX_AGE_HOURS}h), "
+                f"{skipped_filter} filtered, {skipped_cap} capped, "
+                f"{podcast_transcript_count}/{max_podcasts} transcripts resolved."
+            )
+        except Exception as exc:
+            log(f"Warning: skipping feed {url} due to error: {exc}")
+
+    _prune_transcript_cache(manifest, now_dt)
+    return lines
+
+
+def summarize_for_audio(items: list[str], client: genai.Client) -> str:
+    today_est = datetime.datetime.now(ZoneInfo("America/New_York")).strftime("%A, %B %d, %Y")
+    prompt = (
+        f"Today is {today_est}. Open the briefing by greeting the listener with this exact day and date.\n\n"
+        "Write a concise 10 to 15 minute spoken news briefing (1800 to 2100 words) "
+        "Mention every unique npr news now headline "
+        "make sure here are no fillers, sponsors or repeats in the headlines "
+        "Keep the intro short and quick and match the speech cadence to traditional morning news outlets "
+        "from these recent items. Use natural spoken sentences only—no bullet points, "
+        "asterisks, markdown, URLs, or 'welcome back' filler. Group related items smoothly "
+        "and end with a brief sign-off.\n\n"
+        + "\n".join(items)
+    )
+    log(f"Sending {len(items)} items to {SUMMARY_MODEL} for script generation...")
+    response = client.models.generate_content(
+        model=SUMMARY_MODEL,
+        contents=prompt,
+    )
+    return (response.text or "").strip()
+
+
+def synthesize_mp3(script_text: str, out_file: Path) -> None:
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    txt_file = out_file.with_suffix(".txt")
+    txt_file.write_text(script_text, encoding="utf-8")
+
+    try:
+        last_err = None
+        for voice in VOICES:
+            for attempt in range(1, 4):
+                try:
+                    log(f"Synthesizing MP3 with edge-tts (voice={voice}, attempt={attempt}/3)...")
+                    subprocess.run(
+                        [
+                            "edge-tts",
+                            "--voice",
+                            voice,
+                            "--file",
+                            str(txt_file),
+                            "--write-media",
+                            str(out_file),
+                        ],
+                        check=True,
+                    )
+                    if out_file.exists() and out_file.stat().st_size > 0:
+                        log(f"MP3 generated: {out_file.name} ({out_file.stat().st_size} bytes)")
+                        return
+                except subprocess.CalledProcessError as exc:
+                    last_err = exc
+                    log(f"Warning: edge-tts failed (voice={voice}, attempt={attempt}), retrying...")
+                    time.sleep(3 * attempt)
+        raise RuntimeError(f"All edge-tts attempts failed: {last_err}")
+    finally:
+        txt_file.unlink(missing_ok=True)
+
+
+def cleanup_old_mp3s(keep_files: set[str]) -> None:
+    if not EPISODES_DIR.exists():
+        return
+    for mp3 in EPISODES_DIR.glob("*.mp3"):
+        if mp3.name not in keep_files:
+            mp3.unlink(missing_ok=True)
+
+
+def build_item_element(mp3_file: Path, now_dt: datetime.datetime) -> ET.Element:
+    pub_date = email.utils.format_datetime(now_dt)
+    guid = f"daily-brief-{now_dt.strftime('%Y-%m-%d-%H%M%S')}"
+    audio_url = f"{PAGES_BASE_URL}/episodes/{mp3_file.name}"
+    file_size = str(mp3_file.stat().st_size)
+
+    item = ET.Element("item")
+    ET.SubElement(item, "title").text = f"Daily Brief - {now_dt.strftime('%b %d, %Y')}"
+    ET.SubElement(item, "pubDate").text = pub_date
+    ET.SubElement(item, "guid", isPermaLink="false").text = guid
+    ET.SubElement(
+        item,
+        "enclosure",
+        url=audio_url,
+        length=file_size,
+        type="audio/mpeg",
+    )
+    return item
+
+
+def write_rss_feed(mp3_file: Path, now_dt: datetime.datetime) -> None:
+    FEED_PATH.parent.mkdir(parents=True, exist_ok=True)
+    pub_date = email.utils.format_datetime(now_dt)
+
+    existing_items: list[ET.Element] = []
+    if FEED_PATH.exists():
+        try:
+            old_tree = ET.parse(FEED_PATH)
+            old_channel = old_tree.getroot().find("channel")
+            if old_channel is not None:
+                for old_item in old_channel.findall("item"):
+                    enclosure = old_item.find("enclosure")
+                    enc_url = enclosure.attrib.get("url", "") if enclosure is not None else ""
+                    if not enc_url.endswith(f"/episodes/{mp3_file.name}"):
+                        existing_items.append(old_item)
+        except ET.ParseError:
+            pass
+
+    new_item = build_item_element(mp3_file, now_dt)
+    kept_items = [new_item] + existing_items[: max(KEEP_DAYS - 1, 0)]
+
+    keep_mp3_names = {mp3_file.name}
+    for it in kept_items:
+        enc = it.find("enclosure")
+        if enc is not None:
+            url = enc.attrib.get("url", "")
+            if "/episodes/" in url:
+                keep_mp3_names.add(url.rsplit("/episodes/", 1)[-1])
+
+    cleanup_old_mp3s(keep_mp3_names)
+
+    rss = ET.Element(
+        "rss",
+        version="2.0",
+        attrib={"xmlns:itunes": "http://www.itunes.com/dtds/podcast-1.0.dtd"},
+    )
+    channel = ET.SubElement(rss, "channel")
+    ET.SubElement(channel, "title").text = "Personal Daily Brief"
+    ET.SubElement(channel, "link").text = PAGES_BASE_URL or "https://example.com"
+    ET.SubElement(channel, "description").text = "Automated daily headline summary"
+    ET.SubElement(channel, "language").text = "en-us"
+    ET.SubElement(channel, "lastBuildDate").text = pub_date
+
+    for it in kept_items:
+        channel.append(it)
+
+    tree = ET.ElementTree(rss)
+    ET.indent(tree, space="  ")
+    tree.write(FEED_PATH, encoding="utf-8", xml_declaration=True)
+    log(f"RSS feed updated at {FEED_PATH} ({len(kept_items)} items kept).")
+
+
+def main() -> None:
+    now_dt = datetime.datetime.now(datetime.timezone.utc)
+    log(f"Starting daily brief run (UTC={now_dt.isoformat()}, MAX_AGE_HOURS={MAX_AGE_HOURS}).")
+    client = genai.Client()
+
+    items = collect_items(now_dt, genai_client=client)
+    if not items:
+        raise RuntimeError("No recent RSS items found.")
+    script_text = summarize_for_audio(items, client=client)
+    if not script_text:
+        raise RuntimeError("Empty summary returned by Gemini.")
+
+    timestamp_slug = now_dt.strftime("%Y-%m-%d-%H%M%S")
+    mp3_path = EPISODES_DIR / f"brief-{timestamp_slug}.mp3"
+    synthesize_mp3(script_text, mp3_path)
+    write_rss_feed(mp3_path, now_dt)
+    log("Daily brief run completed successfully.")
+
+
+if __name__ == "__main__":
+    main()
