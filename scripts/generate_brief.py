@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
@@ -521,10 +522,18 @@ def write_rss_feed(mp3_file: Path, now_dt: datetime.datetime) -> None:
 
 def main() -> None:
     now_dt = datetime.datetime.now(datetime.timezone.utc)
-    log(f"Starting daily brief run (UTC={now_dt.isoformat()}, MAX_AGE_HOURS={MAX_AGE_HOURS}).")
+    cache_only = "--cache-only" in sys.argv
+    log(
+        f"Starting daily brief run (UTC={now_dt.isoformat()}, "
+        f"MAX_AGE_HOURS={MAX_AGE_HOURS}, cache_only={cache_only})."
+    )
     client = genai.Client()
 
     items = collect_items(now_dt, genai_client=client)
+    if cache_only:
+        log("Cache-only mode complete; skipping summarization, TTS, and RSS update.")
+        return
+
     if not items:
         raise RuntimeError("No recent RSS items found.")
     script_text = summarize_for_audio(items, client=client)
