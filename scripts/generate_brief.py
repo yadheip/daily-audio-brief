@@ -29,13 +29,19 @@ PODCAST_TRANSCRIPT_FEEDS = {
     "https://feed.podbean.com/dailyworldbrief/feed.xml",
 }
 
+MAX_TRANSCRIPTS_PER_FEED = {
+    "https://feeds.npr.org/500005/podcast.xml": 24,
+    "https://unbiasedheadlines.com/podcasts.rss": 12,
+    "https://feed.podbean.com/dailyworldbrief/feed.xml": 12,
+}
+
 INCLUDE_KEYWORDS = []
 EXCLUDE_KEYWORDS = ["sponsored"]
 
 MAX_ITEMS_PER_FEED = 12
-MAX_AGE_HOURS = 36
+MAX_AGE_HOURS = 24
 KEEP_DAYS = 2
-MAX_TRANSCRIPT_CHARS = 12000
+MAX_TRANSCRIPT_CHARS = 5000
 VOICES = [
     "en-US-AndrewNeural",
     "en-US-ChristopherNeural",
@@ -70,8 +76,8 @@ ALLOW_AUDIO_FALLBACK = os.environ.get("ALLOW_AUDIO_FALLBACK", "true").lower() in
 HTTP_HEADERS = {"User-Agent": "yadheip-daily-audio-brief/1.0"}
 
 
-def is_recent(entry) -> bool:
-    cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=MAX_AGE_HOURS)
+def is_recent(entry, now_dt: datetime.datetime) -> bool:
+    cutoff = now_dt - datetime.timedelta(hours=MAX_AGE_HOURS)
     published = entry.get("published_parsed") or entry.get("updated_parsed")
     if not published:
         return True
@@ -220,19 +226,27 @@ def _prune_transcript_cache(manifest: dict[str, dict], now_dt: datetime.datetime
 def _resolve_podcast_transcript(
     feed_url: str,
     entry,
+    episode_key: str,
+    audio_url: str | None,
     xml_transcripts: dict[str, list[tuple[str, str]]],
     manifest: dict[str, dict],
     now_dt: datetime.datetime,
     genai_client: genai.Client | None,
 ) -> tuple[str, str] | None:
     TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
-    audio_url = _get_enclosure_url(entry)
-    key = _episode_key(feed_url, entry, audio_url)
-    txt_path = TRANSCRIPTS_DIR / f"{key}.txt"
+    txt_path = TRANSCRIPTS_DIR / f"{episode_key}.txt"
     title = (entry.get("title") or "Untitled").strip()
 
     if txt_path.exists():
-        return txt_path.read_text(encoding="utf-8"), "cache"
+        text = txt_path.read_text(encoding="utf-8")
+        manifest[episode_key] = {
+            "feed_url": feed_url,
+            "title": title,
+            "cached_at": now_dt.isoformat(),
+            "source_mode": "cache",
+            "file": txt_path.name,
+        }
+        return text, "cache"
 
     candidates = xml_transcripts.get((entry.get("id") or "").strip(), []) or xml_transcripts.get(
         (audio_url or "").strip(), []
@@ -244,7 +258,7 @@ def _resolve_podcast_transcript(
                 cleaned = clean_transcript_text(raw, mime)
                 if len(cleaned) > 100:
                     txt_path.write_text(cleaned, encoding="utf-8")
-                    manifest[key] = {
+                    manifest[episode_key] = {
                         "feed_url": feed_url,
                         "title": title,
                         "cached_at": now_dt.isoformat(),
@@ -260,7 +274,7 @@ def _resolve_podcast_transcript(
             transcript = _transcribe_audio_fallback(genai_client, audio_url)
             if transcript:
                 txt_path.write_text(transcript, encoding="utf-8")
-                manifest[key] = {
+                manifest[episode_key] = {
                     "feed_url": feed_url,
                     "title": title,
                     "cached_at": now_dt.isoformat(),
@@ -286,10 +300,13 @@ def collect_items(now_dt: datetime.datetime, genai_client: genai.Client | None =
                 continue
             source = parsed.feed.get("title") or url
             xml_transcripts = _extract_feed_transcripts(url) if url in PODCAST_TRANSCRIPT_FEEDS else {}
+            seen_episode_keys: set[str] = set()
+            podcast_transcript_count = 0
+            max_podcasts = MAX_TRANSCRIPTS_PER_FEED.get(url, 6)
             count = 0
 
             for entry in parsed.entries:
-                if not is_recent(entry):
+                if not is_recent(entry, now_dt):
                     continue
                 title = (entry.get("title") or "").strip()
                 summary = (entry.get("summary") or "").strip()
@@ -297,17 +314,22 @@ def collect_items(now_dt: datetime.datetime, genai_client: genai.Client | None =
                     continue
 
                 detail = summary[:500]
-                if url in PODCAST_TRANSCRIPT_FEEDS and count == 0:
-                    resolved = _resolve_podcast_transcript(
-                        url, entry, xml_transcripts, manifest, now_dt, genai_client
-                    )
-                    if resolved:
-                        transcript_text, mode = resolved
-                        detail = f"{detail} | Transcript ({mode}): {transcript_text[:MAX_TRANSCRIPT_CHARS]}"
+                if url in PODCAST_TRANSCRIPT_FEEDS and podcast_transcript_count < max_podcasts:
+                    audio_url = _get_enclosure_url(entry)
+                    ep_key = _episode_key(url, entry, audio_url)
+                    if ep_key not in seen_episode_keys:
+                        resolved = _resolve_podcast_transcript(
+                            url, entry, ep_key, audio_url, xml_transcripts, manifest, now_dt, genai_client
+                        )
+                        if resolved:
+                            seen_episode_keys.add(ep_key)
+                            podcast_transcript_count += 1
+                            transcript_text, mode = resolved
+                            detail = f"{detail} | Transcript ({mode}): {transcript_text[:MAX_TRANSCRIPT_CHARS]}"
 
                 lines.append(f"[{source}] {title}: {detail}")
                 count += 1
-                if count >= MAX_ITEMS_PER_FEED:
+                if url not in PODCAST_TRANSCRIPT_FEEDS and count >= MAX_ITEMS_PER_FEED:
                     break
         except Exception as exc:
             print(f"Warning: skipping feed {url} due to error: {exc}")
@@ -321,7 +343,7 @@ def summarize_for_audio(items: list[str], client: genai.Client) -> str:
     prompt = (
         f"Today is {today_est}. Open the briefing by greeting the listener with this exact day and date.\n\n"
         "Write a concise 10 to 15 minute spoken news briefing (1800 to 2100 words) "
-        "Ensure you always mention every unique nor news now headline "
+        "Mention every unique npr news now headline "
         "make sure here are no fillers, sponsors or repeats in the headlines "
         "Keep the intro short and quick and match the speech cadence to traditional morning news outlets "
         "from these recent items. Use natural spoken sentences only—no bullet points, "
