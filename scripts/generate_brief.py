@@ -76,6 +76,7 @@ FEED_PATH = FEED_DIR / FEED_FILENAME
 TRANSCRIBE_MODEL = os.environ.get("GEMINI_TRANSCRIBE_MODEL", "gemini-3.5-flash-lite")
 SUMMARY_MODEL = os.environ.get("GEMINI_SUMMARY_MODEL", "gemini-3.5-flash-lite")
 ALLOW_AUDIO_FALLBACK = os.environ.get("ALLOW_AUDIO_FALLBACK", "true").lower() in ("1", "true", "yes")
+ENABLE_GRAMMAR_PASS = os.environ.get("ENABLE_GRAMMAR_PASS", "true").lower() in ("1", "true", "yes")
 
 HTTP_HEADERS = {"User-Agent": "yadheip-daily-audio-brief/1.0"}
 
@@ -165,7 +166,7 @@ def strip_sponsor_boilerplate(text: str) -> str:
 
 
 def sanitize_script(script_text: str) -> str:
-    """Final cleanup pass for anchor leaks and known ASR/LLM typos."""
+    """Final deterministic cleanup for anchor leaks, typos, and TTS punctuation."""
     cleaned = script_text
     for pattern in BOILERPLATE_PATTERNS:
         cleaned = re.sub(pattern, "", cleaned)
@@ -173,7 +174,13 @@ def sanitize_script(script_text: str) -> str:
     cleaned = re.sub(r"\ba today ceasefire\b", "a two-day ceasefire", cleaned, flags=re.I)
     cleaned = re.sub(r"\bthe today ceasefire\b", "the two-day ceasefire", cleaned, flags=re.I)
     cleaned = re.sub(r"\bwill also is continuing\b", "will also continue", cleaned, flags=re.I)
+    cleaned = re.sub(r"\b([A-Za-z]+)\s+\1\b", r"\1", cleaned, flags=re.I)
 
+    # Strip markdown/TTS-hostile artifacts
+    cleaned = re.sub(r"[*_`#]+", "", cleaned)
+    cleaned = re.sub(r",\s*\.", ".", cleaned)
+    cleaned = re.sub(r"\.{2,}", ".", cleaned)
+    cleaned = re.sub(r"\s*—\s*", ", ", cleaned)
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     cleaned = "\n".join(line.strip() for line in cleaned.splitlines())
@@ -777,6 +784,54 @@ def verify_and_repair_coverage(
     return script_text
 
 
+def proofread_for_tts(script_text: str, client: genai.Client) -> str:
+    """Copy-edit pass for grammar, sentence flow, splice cleanup, and TTS readability."""
+    if not ENABLE_GRAMMAR_PASS or not script_text:
+        return script_text
+
+    today_est = datetime.datetime.now(ZoneInfo("America/New_York")).strftime("%A, %B %d, %Y")
+    orig_words = len(script_text.split())
+    prompt = (
+        f"Today is {today_est}. Proofread and polish this news briefing strictly for grammar, "
+        "natural spoken rhythm, and text-to-speech pronunciation.\n"
+        "Rules:\n"
+        "- Fix grammar errors, subject-verb agreement, doubled words, and awkward repair-pass splices.\n"
+        "- Move or separate any stray sentence that does not match its paragraph's topic (for example, "
+        "never leave unrelated security/detention notes attached to obituaries).\n"
+        "- Normalize TTS-awkward formatting into smooth spoken text (spell out '%' as 'percent' when "
+        "natural, remove markdown/slashes/parentheses, keep clean pauses between paragraphs).\n"
+        "- Do NOT add new facts, drop stories, alter numbers/percentages, or introduce radio anchor sign-ins.\n"
+        "- Return only the polished spoken script.\n\n"
+        "SCRIPT:\n"
+        + script_text
+    )
+
+    last_err = None
+    for attempt in range(1, 4):
+        try:
+            response = client.models.generate_content(
+                model=SUMMARY_MODEL,
+                contents=prompt,
+            )
+            polished = (response.text or "").strip()
+            if polished and len(polished.split()) >= int(orig_words * 0.90):
+                log(
+                    f"TTS grammar pass applied on attempt {attempt}/3 "
+                    f"({orig_words} -> {len(polished.split())} words)."
+                )
+                return polished
+            log("Warning: TTS grammar pass output too short; keeping previous script.")
+            return script_text
+        except Exception as exc:
+            last_err = exc
+            log(f"Warning: TTS grammar pass attempt {attempt}/3 failed: {exc}")
+            if attempt < 3:
+                time.sleep(5 * attempt)
+
+    log(f"Warning: TTS grammar pass failed after 3 attempts ({last_err}); keeping previous script.")
+    return script_text
+
+
 def synthesize_mp3(script_text: str, out_file: Path) -> None:
     out_file.parent.mkdir(parents=True, exist_ok=True)
     txt_file = out_file.with_suffix(".txt")
@@ -915,6 +970,7 @@ def main() -> None:
         raise RuntimeError("Empty summary returned by Gemini.")
 
     script_text = verify_and_repair_coverage(script_text, npr_ledger, client=client)
+    script_text = proofread_for_tts(script_text, client=client)
     script_text = sanitize_script(script_text)
 
     timestamp_slug = now_dt.strftime("%Y-%m-%d-%H%M%S")
