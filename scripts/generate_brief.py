@@ -63,6 +63,7 @@ EPISODES_DIR = ROOT / "episodes"
 FEED_DIR = ROOT / "feed"
 CACHE_DIR = ROOT / ".cache"
 TRANSCRIPTS_DIR = CACHE_DIR / "transcripts"
+SCRIPTS_DIR = CACHE_DIR / "scripts"
 MANIFEST_PATH = CACHE_DIR / "manifest.json"
 
 PAGES_BASE_URL = os.environ.get("PAGES_BASE_URL", "").rstrip("/")
@@ -206,22 +207,40 @@ def _transcribe_audio_fallback(client: genai.Client, audio_url: str, title: str)
                 pass
 
 
-def _load_manifest() -> dict[str, dict]:
+def _load_manifest() -> dict:
     if not MANIFEST_PATH.exists():
-        return {}
+        return {"transcripts": {}, "scripts": {}}
     try:
-        return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        data = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     except Exception:
-        return {}
+        return {"transcripts": {}, "scripts": {}}
+
+    # Migrate flat legacy manifest dicts into {"transcripts": ..., "scripts": ...}
+    if isinstance(data, dict) and "transcripts" not in data and "scripts" not in data:
+        return {"transcripts": data, "scripts": {}}
+
+    data.setdefault("transcripts", {})
+    data.setdefault("scripts", {})
+    return data
 
 
-def _prune_transcript_cache(manifest: dict[str, dict], now_dt: datetime.datetime) -> None:
+def _save_manifest(manifest: dict) -> None:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    MANIFEST_PATH.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+
+def _prune_cache(manifest: dict, now_dt: datetime.datetime) -> None:
     TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+    SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
     cutoff = now_dt - datetime.timedelta(days=KEEP_DAYS)
-    kept_files: set[str] = set()
-    removed = 0
 
-    for key, meta in list(manifest.items()):
+    transcripts_meta: dict[str, dict] = manifest.get("transcripts", {})
+    scripts_meta: dict[str, dict] = manifest.get("scripts", {})
+
+    kept_transcript_files: set[str] = set()
+    removed_transcripts = 0
+
+    for key, meta in list(transcripts_meta.items()):
         try:
             cached_dt = datetime.datetime.fromisoformat(meta.get("cached_at", ""))
         except Exception:
@@ -230,19 +249,62 @@ def _prune_transcript_cache(manifest: dict[str, dict], now_dt: datetime.datetime
         if cached_dt < cutoff:
             if filename:
                 (TRANSCRIPTS_DIR / filename).unlink(missing_ok=True)
-            del manifest[key]
-            removed += 1
+            del transcripts_meta[key]
+            removed_transcripts += 1
         elif filename:
-            kept_files.add(filename)
+            kept_transcript_files.add(filename)
 
     for txt in TRANSCRIPTS_DIR.glob("*.txt"):
-        if txt.name not in kept_files:
+        if txt.name not in kept_transcript_files:
             txt.unlink(missing_ok=True)
-            removed += 1
+            removed_transcripts += 1
 
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    MANIFEST_PATH.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    log(f"Cache pruned: {len(kept_files)} kept, {removed} removed.")
+    kept_script_files: set[str] = set()
+    removed_scripts = 0
+
+    for key, meta in list(scripts_meta.items()):
+        try:
+            cached_dt = datetime.datetime.fromisoformat(meta.get("cached_at", ""))
+        except Exception:
+            cached_dt = now_dt
+        filename = meta.get("file", "")
+        if cached_dt < cutoff:
+            if filename:
+                (SCRIPTS_DIR / filename).unlink(missing_ok=True)
+            del scripts_meta[key]
+            removed_scripts += 1
+        elif filename:
+            kept_script_files.add(filename)
+
+    for txt in SCRIPTS_DIR.glob("*.txt"):
+        if txt.name not in kept_script_files:
+            txt.unlink(missing_ok=True)
+            removed_scripts += 1
+
+    manifest["transcripts"] = transcripts_meta
+    manifest["scripts"] = scripts_meta
+    _save_manifest(manifest)
+    log(
+        f"Cache pruned: transcripts {len(kept_transcript_files)} kept / {removed_transcripts} removed, "
+        f"scripts {len(kept_script_files)} kept / {removed_scripts} removed."
+    )
+
+
+def save_script_to_cache(script_text: str, timestamp_slug: str, now_dt: datetime.datetime) -> Path:
+    SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+    script_file = SCRIPTS_DIR / f"script-{timestamp_slug}.txt"
+    script_file.write_text(script_text, encoding="utf-8")
+
+    manifest = _load_manifest()
+    manifest["scripts"][timestamp_slug] = {
+        "cached_at": now_dt.isoformat(),
+        "file": script_file.name,
+        "chars": len(script_text),
+        "words": len(script_text.split()),
+    }
+    _save_manifest(manifest)
+    log(f"Script output saved to cache: {script_file}")
+    return script_file
 
 
 def _resolve_podcast_transcript(
@@ -251,7 +313,7 @@ def _resolve_podcast_transcript(
     episode_key: str,
     audio_url: str | None,
     xml_transcripts: dict[str, list[tuple[str, str]]],
-    manifest: dict[str, dict],
+    transcripts_meta: dict[str, dict],
     now_dt: datetime.datetime,
     genai_client: genai.Client | None,
 ) -> tuple[str, str] | None:
@@ -261,7 +323,7 @@ def _resolve_podcast_transcript(
 
     if txt_path.exists():
         text = txt_path.read_text(encoding="utf-8")
-        manifest[episode_key] = {
+        transcripts_meta[episode_key] = {
             "feed_url": feed_url,
             "title": title,
             "cached_at": now_dt.isoformat(),
@@ -281,7 +343,7 @@ def _resolve_podcast_transcript(
                 cleaned = clean_transcript_text(raw, mime)
                 if len(cleaned) > 100:
                     txt_path.write_text(cleaned, encoding="utf-8")
-                    manifest[episode_key] = {
+                    transcripts_meta[episode_key] = {
                         "feed_url": feed_url,
                         "title": title,
                         "cached_at": now_dt.isoformat(),
@@ -299,7 +361,7 @@ def _resolve_podcast_transcript(
             transcript = _transcribe_audio_fallback(genai_client, audio_url, title)
             if transcript:
                 txt_path.write_text(transcript, encoding="utf-8")
-                manifest[episode_key] = {
+                transcripts_meta[episode_key] = {
                     "feed_url": feed_url,
                     "title": title,
                     "cached_at": now_dt.isoformat(),
@@ -319,6 +381,7 @@ def _resolve_podcast_transcript(
 def collect_items(now_dt: datetime.datetime, genai_client: genai.Client | None = None) -> list[str]:
     lines = []
     manifest = _load_manifest()
+    transcripts_meta = manifest["transcripts"]
 
     for url in RSS_FEEDS:
         try:
@@ -358,7 +421,14 @@ def collect_items(now_dt: datetime.datetime, genai_client: genai.Client | None =
                         ep_key = _episode_key(url, entry, audio_url)
                         if ep_key not in seen_episode_keys:
                             resolved = _resolve_podcast_transcript(
-                                url, entry, ep_key, audio_url, xml_transcripts, manifest, now_dt, genai_client
+                                url,
+                                entry,
+                                ep_key,
+                                audio_url,
+                                xml_transcripts,
+                                transcripts_meta,
+                                now_dt,
+                                genai_client,
                             )
                             if resolved:
                                 seen_episode_keys.add(ep_key)
@@ -380,7 +450,7 @@ def collect_items(now_dt: datetime.datetime, genai_client: genai.Client | None =
         except Exception as exc:
             log(f"Warning: skipping feed {url} due to error: {exc}")
 
-    _prune_transcript_cache(manifest, now_dt)
+    _prune_cache(manifest, now_dt)
     return lines
 
 
@@ -541,6 +611,8 @@ def main() -> None:
         raise RuntimeError("Empty summary returned by Gemini.")
 
     timestamp_slug = now_dt.strftime("%Y-%m-%d-%H%M%S")
+    save_script_to_cache(script_text, timestamp_slug, now_dt)
+
     mp3_path = EPISODES_DIR / f"brief-{timestamp_slug}.mp3"
     synthesize_mp3(script_text, mp3_path)
     write_rss_feed(mp3_path, now_dt)
