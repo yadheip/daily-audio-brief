@@ -79,14 +79,14 @@ ALLOW_AUDIO_FALLBACK = os.environ.get("ALLOW_AUDIO_FALLBACK", "true").lower() in
 
 HTTP_HEADERS = {"User-Agent": "yadheip-daily-audio-brief/1.0"}
 
-# Patterns stripped from transcripts before slicing or ledger extraction
+# Patterns stripped from transcripts and final spoken output
 BOILERPLATE_PATTERNS = [
     r"(?is)this message comes from.*?(?=this is npr news now|$)",
     r"(?is)want to hear this podcast without sponsor breaks\?.*?(?:plus\.npr\.org\.?|plus\.mpr\.org\.?|$)",
     r"(?is)amazon prime members can listen to npr news now.*?(?:plus\.npr\.org\.?|plus\.mpr\.org\.?|$)",
     r"(?i)\bthis is npr news now\.?\s*(?:the latest headlines,? every hour\.?)?",
-    r"(?i)\blive from npr news in washington,?\s*i['’]m\s+[a-z\s\-]+\.?",
-    r"(?i)\bi['’]m\s+[a-z\s\-]+,\s*npr news(?:,|\s+in)?\s*washington\.?",
+    r"(?i)\blive from npr news[^.!?]{0,60}[.!?]?",
+    r"(?i)\bi['’]m\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2}[,.\s]+(?:npr news|with npr)[^.!?]{0,40}[.!?]?",
     r"(?i)\byou['’]re listening to npr news(?:\s+from washington)?\.?",
     r"(?i)\bthis is npr news(?:\s+in washington)?\.?",
     r"(?i)\bthis is npr\.?",
@@ -162,6 +162,24 @@ def strip_sponsor_boilerplate(text: str) -> str:
         cleaned = re.sub(pattern, " ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
+
+
+def sanitize_script(script_text: str) -> str:
+    """Final cleanup pass for anchor leaks and known ASR/LLM typos."""
+    cleaned = script_text
+    for pattern in BOILERPLATE_PATTERNS:
+        cleaned = re.sub(pattern, "", cleaned)
+
+    # Fix common ASR/LLM transcription artifact for "two-day"
+    cleaned = re.sub(r"\ba today ceasefire\b", "a two-day ceasefire", cleaned, flags=re.I)
+    cleaned = re.sub(r"\bthe today ceasefire\b", "the two-day ceasefire", cleaned, flags=re.I)
+    cleaned = re.sub(r"\bwill also is continuing\b", "will also continue", cleaned, flags=re.I)
+
+    # Clean up extra spaces left after stripping anchor lines
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    cleaned = "\n".join(line.strip() for line in cleaned.splitlines())
+    return cleaned.strip()
 
 
 def clean_transcript_text(raw: str, mime_type: str = "") -> str:
@@ -660,11 +678,14 @@ def summarize_for_audio(
         )
 
     prompt = (
-        f"Today is {today_est}. Open the briefing by greeting the listener with this exact day and date.\n\n"
+        f"Today is {today_est}. Open the briefing with 'Good morning. Today is {today_est}.' "
+        "Do NOT include any radio anchor intro, name, or location (never say 'Live from NPR News' or 'I'm [name]').\n\n"
         f"Write a spoken news briefing targeting {min_words} to {max_words} words. "
-        "Keep the intro short and quick and match the speech cadence to traditional morning news outlets. "
-        "Use natural spoken sentences only—no bullet points, asterisks, markdown, URLs, sponsors, "
-        "repeats, or 'welcome back' filler. Group related items smoothly and end with a brief sign-off.\n\n"
+        "Match the speech cadence to traditional morning news outlets using natural spoken sentences only—"
+        "no bullet points, asterisks, markdown, URLs, sponsors, duplicate stories, or 'welcome back' filler. "
+        "Double-check all titles and roles so you never swap offices between people (e.g., House vs. Senate leaders). "
+        "Group related items smoothly, mention each distinct metric (such as mortgage rates) only once, "
+        "and end with a brief sign-off.\n\n"
         + ledger_block
         + "SOURCE ITEMS:\n"
         + "\n".join(items)
@@ -708,10 +729,15 @@ def verify_and_repair_coverage(
 
     log(f"Coverage check found {len(missing)} potentially missing ledger entries; running repair pass...")
     repair_prompt = (
-        "The spoken news script below is missing a few required stories from the NPR News Now ledger. "
-        "Rewrite ONLY what is necessary by smoothly weaving each missing story into the script in "
-        "one natural spoken sentence each (no bullet points, markdown, URLs, or filler), keeping the "
-        "existing opening, tone, and sign-off intact.\n\n"
+        "The spoken news script below may be missing a few stories from the NPR News Now ledger. "
+        "For each item in MISSING STORIES TO ADD:\n"
+        "1. If that topic or fact (such as mortgage rates, a specific bill, or an international story) is "
+        "already covered anywhere in CURRENT SCRIPT, skip it so nothing is repeated.\n"
+        "2. Otherwise, smoothly weave it into the most relevant existing paragraph in one natural, "
+        "grammatically clean spoken sentence—never tack raw fragments onto unrelated paragraphs.\n"
+        "3. Preserve all exact titles and roles from the source text (do not swap offices between people).\n"
+        "4. Do NOT add any anchor sign-in like 'Live from NPR News' or 'I'm [name]', no bullet points, "
+        "no markdown, and no filler. Also fix any obvious typos or duplicate mentions you encounter.\n\n"
         "MISSING STORIES TO ADD:\n"
         + "\n".join(missing)
         + "\n\nCURRENT SCRIPT:\n"
@@ -881,6 +907,7 @@ def main() -> None:
         raise RuntimeError("Empty summary returned by Gemini.")
 
     script_text = verify_and_repair_coverage(script_text, npr_ledger, client=client)
+    script_text = sanitize_script(script_text)
 
     timestamp_slug = now_dt.strftime("%Y-%m-%d-%H%M%S")
     save_script_to_cache(script_text, timestamp_slug, now_dt)
