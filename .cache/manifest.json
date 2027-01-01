@@ -80,7 +80,7 @@
     "658b564a6267e4ad": {
       "feed_url": "https://unbiasedheadlines.com/podcasts.rss",
       "title": "Unbiased Headlines Podcast Daily \u2013 Thursday, December 31, 2026",
-      "cached_at": "2027-01-01T16:28:49.512191+00:00",
+      "cached_at": "2027-01-01T16:41:41.476534+00:00",
       "source_mode": "cache",
       "file": "658b564a6267e4ad.txt"
     },
@@ -192,29 +192,29 @@
     "03dc149c726ff417": {
       "feed_url": "https://feed.podbean.com/dailyworldbrief/feed.xml",
       "title": "The Daily World Brief | DR Congo ceasefire opens vital window for Ebola aid amid conflict",
-      "cached_at": "2027-01-01T16:28:49.512191+00:00",
+      "cached_at": "2027-01-01T16:41:41.476534+00:00",
       "source_mode": "cache",
       "file": "03dc149c726ff417.txt"
     },
     "147320065ba6f0b0": {
       "feed_url": "https://feeds.npr.org/500005/podcast.xml",
       "title": "9am ET, January 01 | The latest headlines from NPR",
-      "cached_at": "2027-01-01T16:28:49.512191+00:00",
+      "cached_at": "2027-01-01T16:41:41.476534+00:00",
       "source_mode": "cache",
       "file": "147320065ba6f0b0.txt"
     },
     "c19ba108ee8b5b93": {
       "feed_url": "https://feeds.npr.org/500005/podcast.xml",
       "title": "11am ET, January 01 | The latest headlines from NPR",
-      "cached_at": "2027-01-01T16:28:49.512191+00:00",
-      "source_mode": "audio-transcribed",
+      "cached_at": "2027-01-01T16:41:41.476534+00:00",
+      "source_mode": "cache",
       "file": "c19ba108ee8b5b93.txt"
     },
     "590fd6c3c29bb2dc": {
       "feed_url": "https://feeds.npr.org/500005/podcast.xml",
       "title": "10am ET, January 01 | The latest headlines from NPR",
-      "cached_at": "2027-01-01T16:28:49.512191+00:00",
-      "source_mode": "audio-transcribed",
+      "cached_at": "2027-01-01T16:41:41.476534+00:00",
+      "source_mode": "cache",
       "file": "590fd6c3c29bb2dc.txt"
     }
   },
@@ -224,6 +224,12 @@
       "file": "script-2027-01-01-162849.txt",
       "chars": 8207,
       "words": 1240
+    },
+    "2027-01-01-164141": {
+      "cached_at": "2027-01-01T16:41:41.476534+00:00",
+      "file": "script-2027-01-01-164141.txt",
+      "chars": 10729,
+      "words": 1621
     }
   }
 }
