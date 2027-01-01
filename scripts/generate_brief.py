@@ -170,12 +170,10 @@ def sanitize_script(script_text: str) -> str:
     for pattern in BOILERPLATE_PATTERNS:
         cleaned = re.sub(pattern, "", cleaned)
 
-    # Fix common ASR/LLM transcription artifact for "two-day"
     cleaned = re.sub(r"\ba today ceasefire\b", "a two-day ceasefire", cleaned, flags=re.I)
     cleaned = re.sub(r"\bthe today ceasefire\b", "the two-day ceasefire", cleaned, flags=re.I)
     cleaned = re.sub(r"\bwill also is continuing\b", "will also continue", cleaned, flags=re.I)
 
-    # Clean up extra spaces left after stripping anchor lines
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     cleaned = "\n".join(line.strip() for line in cleaned.splitlines())
@@ -683,8 +681,12 @@ def summarize_for_audio(
         f"Write a spoken news briefing targeting {min_words} to {max_words} words. "
         "Match the speech cadence to traditional morning news outlets using natural spoken sentences only—"
         "no bullet points, asterisks, markdown, URLs, sponsors, duplicate stories, or 'welcome back' filler. "
+        "Keep every figure, count, and percentage exact to the source items (never drop or add a zero). "
         "Double-check all titles and roles so you never swap offices between people (e.g., House vs. Senate leaders). "
-        "Group related items smoothly, mention each distinct metric (such as mortgage rates) only once, "
+        "Update relative time phrases from earlier reports to match today's date (use past tense for events that "
+        "already happened yesterday or overnight). "
+        "Group related items smoothly, keep each topic in its own matching paragraph (never append unrelated "
+        "news onto obituaries or cultural items), mention each distinct metric (such as mortgage rates) only once, "
         "and end with a brief sign-off.\n\n"
         + ledger_block
         + "SOURCE ITEMS:\n"
@@ -710,6 +712,7 @@ def verify_and_repair_coverage(
     if not npr_ledger or not script_text:
         return script_text
 
+    today_est = datetime.datetime.now(ZoneInfo("America/New_York")).strftime("%A, %B %d, %Y")
     script_lower = script_text.lower()
     script_words = set(re.findall(r"[a-z]{4,}", script_lower))
     missing: list[str] = []
@@ -729,15 +732,19 @@ def verify_and_repair_coverage(
 
     log(f"Coverage check found {len(missing)} potentially missing ledger entries; running repair pass...")
     repair_prompt = (
-        "The spoken news script below may be missing a few stories from the NPR News Now ledger. "
+        f"Today is {today_est}. The spoken news script below may be missing a few stories from the NPR News Now ledger. "
         "For each item in MISSING STORIES TO ADD:\n"
         "1. If that topic or fact (such as mortgage rates, a specific bill, or an international story) is "
         "already covered anywhere in CURRENT SCRIPT, skip it so nothing is repeated.\n"
-        "2. Otherwise, smoothly weave it into the most relevant existing paragraph in one natural, "
-        "grammatically clean spoken sentence—never tack raw fragments onto unrelated paragraphs.\n"
-        "3. Preserve all exact titles and roles from the source text (do not swap offices between people).\n"
-        "4. Do NOT add any anchor sign-in like 'Live from NPR News' or 'I'm [name]', no bullet points, "
-        "no markdown, and no filler. Also fix any obvious typos or duplicate mentions you encounter.\n\n"
+        "2. Otherwise, smoothly weave it into the paragraph on that SAME topic in one natural, grammatically "
+        "clean spoken sentence. If no paragraph matches the topic, place it in its own brief standalone paragraph—"
+        "never tack unrelated news onto obituaries, cultural items, or unrelated foreign stories.\n"
+        "3. Preserve exact numbers, counts, percentages, and official titles from the source text "
+        "(do not swap offices between people or alter digits).\n"
+        "4. Adjust stale relative time phrases from earlier reports to match today's date (use past tense for "
+        "events from yesterday or overnight).\n"
+        "5. Do NOT add any anchor sign-in like 'Live from NPR News' or 'I'm [name]', no bullet points, "
+        "no markdown, and no filler. Fix any obvious typos or duplicate mentions you encounter.\n\n"
         "MISSING STORIES TO ADD:\n"
         + "\n".join(missing)
         + "\n\nCURRENT SCRIPT:\n"
@@ -745,6 +752,7 @@ def verify_and_repair_coverage(
     )
 
     last_err = None
+    orig_words = len(script_text.split())
     for attempt in range(1, 4):
         try:
             response = client.models.generate_content(
@@ -752,10 +760,10 @@ def verify_and_repair_coverage(
                 contents=repair_prompt,
             )
             repaired = (response.text or "").strip()
-            if repaired and len(repaired.split()) >= len(script_text.split()):
+            if repaired and len(repaired.split()) >= int(orig_words * 0.95):
                 log(
                     f"Coverage repair applied on attempt {attempt}/3 "
-                    f"({len(script_text.split())} -> {len(repaired.split())} words)."
+                    f"({orig_words} -> {len(repaired.split())} words)."
                 )
                 return repaired
             return script_text
