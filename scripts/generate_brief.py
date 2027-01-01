@@ -188,17 +188,58 @@ def _extract_keywords(text: str) -> set[str]:
     return {w for w in words if w not in STOPWORDS}
 
 
+def _extract_entities(text: str) -> set[str]:
+    caps = re.findall(r"\b[A-Z][a-z]{2,}\b", text)
+    nums = re.findall(r"\b\d+(?:\.\d+)?%?\b", text)
+    ents = {c.lower() for c in caps if c.lower() not in STOPWORDS}
+    ents.update(nums)
+    return ents
+
+
 def extract_npr_ledger(npr_transcripts: list[str]) -> list[str]:
     """Deterministically extract and deduplicate one-line NPR News Now story entries."""
     candidate_segments: list[str] = []
+    story_starters = (
+        "Meanwhile,",
+        "In ",
+        "Officials ",
+        "President ",
+        "California",
+        "Russia",
+        "Ukraine",
+        "Great Britain",
+        "Emergency rooms",
+        "Mortgage rates",
+        "Wall Street",
+        "Stock",
+        "China",
+        "The National",
+        "The Federal",
+        "The Department",
+        "New restrictions",
+        "More than",
+        "A federal",
+        "A powerful",
+        "One of",
+        "At least",
+        "Imagine",
+        "2026 ",
+        "Today marks",
+        "French President",
+        "EPA administrator",
+    )
 
     for raw_text in npr_transcripts:
         cleaned = strip_sponsor_boilerplate(raw_text)
-        parts = re.split(
-            r"(?:[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?,\s*NPR News(?:,\s*[A-Za-z\s]+)?\.|(?<=[.!?])\s+(?=(?:Meanwhile,|In [A-Z][a-z]+,|Officials |President |California|Russia|Ukraine|Great Britain|Emergency rooms|Mortgage rates|Wall Street|Stock|China|The National|The Federal|The Department|New restrictions|More than|A federal|A powerful|One of|At least|Imagine|2026 |Today marks|French President|EPA administrator)))",
+        cleaned = re.sub(
+            r"[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?,\s*NPR News(?:,\s*[A-Za-z\s]+)?\.",
+            " |SPLIT| ",
             cleaned,
         )
-        for seg in parts:
+        for starter in story_starters:
+            cleaned = cleaned.replace(f" {starter}", f" |SPLIT| {starter}")
+
+        for seg in cleaned.split("|SPLIT|"):
             seg = re.sub(r"\s+", " ", seg).strip()
             if len(seg) < 50:
                 continue
@@ -210,21 +251,31 @@ def extract_npr_ledger(npr_transcripts: list[str]) -> list[str]:
 
     ledger: list[str] = []
     ledger_keywords: list[set[str]] = []
+    ledger_entities: list[set[str]] = []
 
     for entry in candidate_segments:
         kws = _extract_keywords(entry)
+        ents = _extract_entities(entry)
         if len(kws) < 3:
             continue
         is_dup = False
-        for existing_kws in ledger_keywords:
+        for existing_kws, existing_ents in zip(ledger_keywords, ledger_entities):
+            union_len = len(kws | existing_kws) or 1
+            jaccard = len(kws & existing_kws) / union_len
             overlap = len(kws & existing_kws)
             denom = max(1, min(len(kws), len(existing_kws)))
-            if overlap / denom >= 0.55:
+            ent_overlap = (
+                len(ents & existing_ents) / max(1, min(len(ents), len(existing_ents)))
+                if ents and existing_ents
+                else 0.0
+            )
+            if jaccard >= 0.35 or (overlap / denom >= 0.50 and ent_overlap >= 0.40):
                 is_dup = True
                 break
         if not is_dup:
             ledger.append(entry)
             ledger_keywords.append(kws)
+            ledger_entities.append(ents)
 
     log(f"NPR News Now ledger extracted: {len(ledger)} unique stories from {len(npr_transcripts)} transcripts.")
     return ledger
@@ -634,7 +685,7 @@ def verify_and_repair_coverage(
     npr_ledger: list[str],
     client: genai.Client,
 ) -> str:
-    """Cheap keyword/entity check against the ledger + one-shot repair if entries are missing."""
+    """Cheap keyword/entity check against the ledger + retry-backed repair pass if entries are missing."""
     if not npr_ledger or not script_text:
         return script_text
 
@@ -666,18 +717,29 @@ def verify_and_repair_coverage(
         + "\n\nCURRENT SCRIPT:\n"
         + script_text
     )
-    try:
-        response = client.models.generate_content(
-            model=SUMMARY_MODEL,
-            contents=repair_prompt,
-        )
-        repaired = (response.text or "").strip()
-        if repaired and len(repaired.split()) >= len(script_text.split()):
-            log(f"Coverage repair applied ({len(script_text.split())} -> {len(repaired.split())} words).")
-            return repaired
-    except Exception as exc:
-        log(f"Warning: coverage repair call failed: {exc}")
 
+    last_err = None
+    for attempt in range(1, 4):
+        try:
+            response = client.models.generate_content(
+                model=SUMMARY_MODEL,
+                contents=repair_prompt,
+            )
+            repaired = (response.text or "").strip()
+            if repaired and len(repaired.split()) >= len(script_text.split()):
+                log(
+                    f"Coverage repair applied on attempt {attempt}/3 "
+                    f"({len(script_text.split())} -> {len(repaired.split())} words)."
+                )
+                return repaired
+            return script_text
+        except Exception as exc:
+            last_err = exc
+            log(f"Warning: coverage repair attempt {attempt}/3 failed: {exc}")
+            if attempt < 3:
+                time.sleep(5 * attempt)
+
+    log(f"Warning: coverage repair call failed after 3 attempts: {last_err}")
     return script_text
 
 
