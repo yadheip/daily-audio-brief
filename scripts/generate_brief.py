@@ -30,8 +30,10 @@ PODCAST_TRANSCRIPT_FEEDS = {
     "https://feed.podbean.com/dailyworldbrief/feed.xml",
 }
 
+NPR_NEWS_NOW_URL = "https://feeds.npr.org/500005/podcast.xml"
+
 MAX_TRANSCRIPTS_PER_FEED = {
-    "https://feeds.npr.org/500005/podcast.xml": 24,
+    NPR_NEWS_NOW_URL: 24,
     "https://unbiasedheadlines.com/podcasts.rss": 12,
     "https://feed.podbean.com/dailyworldbrief/feed.xml": 12,
 }
@@ -76,6 +78,32 @@ SUMMARY_MODEL = os.environ.get("GEMINI_SUMMARY_MODEL", "gemini-3.5-flash-lite")
 ALLOW_AUDIO_FALLBACK = os.environ.get("ALLOW_AUDIO_FALLBACK", "true").lower() in ("1", "true", "yes")
 
 HTTP_HEADERS = {"User-Agent": "yadheip-daily-audio-brief/1.0"}
+
+# Patterns stripped from transcripts before slicing or ledger extraction
+BOILERPLATE_PATTERNS = [
+    r"(?is)this message comes from.*?(?=this is npr news now|$)",
+    r"(?is)want to hear this podcast without sponsor breaks\?.*?(?:plus\.npr\.org\.?|plus\.mpr\.org\.?|$)",
+    r"(?is)amazon prime members can listen to npr news now.*?(?:plus\.npr\.org\.?|plus\.mpr\.org\.?|$)",
+    r"(?i)\bthis is npr news now\.?\s*(?:the latest headlines,? every hour\.?)?",
+    r"(?i)\blive from npr news in washington,?\s*i['’]m\s+[a-z\s\-]+\.?",
+    r"(?i)\bi['’]m\s+[a-z\s\-]+,\s*npr news(?:,|\s+in)?\s*washington\.?",
+    r"(?i)\byou['’]re listening to npr news(?:\s+from washington)?\.?",
+    r"(?i)\bthis is npr news(?:\s+in washington)?\.?",
+    r"(?i)\bthis is npr\.?",
+    r"(?i)\bit['’]s npr\.?",
+]
+
+STOPWORDS = {
+    "the", "and", "for", "that", "this", "with", "from", "have", "has", "had",
+    "were", "was", "are", "but", "not", "you", "your", "their", "they", "them",
+    "been", "will", "would", "could", "should", "about", "after", "before",
+    "over", "under", "into", "more", "most", "some", "such", "than", "then",
+    "when", "where", "which", "while", "who", "whom", "what", "also", "just",
+    "like", "many", "much", "very", "new", "year", "years", "today", "says",
+    "said", "npr", "news", "reports", "report", "reporting", "washington",
+    "president", "trump", "united", "states", "people", "percent", "million",
+    "billion", "last", "week", "month", "first", "part", "time", "told", "out",
+}
 
 
 def log(msg: str) -> None:
@@ -128,6 +156,14 @@ def _fetch_bytes(url: str, timeout: int = 30) -> bytes:
         return resp.read()
 
 
+def strip_sponsor_boilerplate(text: str) -> str:
+    cleaned = text
+    for pattern in BOILERPLATE_PATTERNS:
+        cleaned = re.sub(pattern, " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
 def clean_transcript_text(raw: str, mime_type: str = "") -> str:
     text = raw
     if "vtt" in mime_type or text.lstrip().startswith("WEBVTT"):
@@ -143,7 +179,57 @@ def clean_transcript_text(raw: str, mime_type: str = "") -> str:
 
     lines = [re.sub(r"\s+", " ", ln).strip() for ln in text.splitlines()]
     lines = [ln for ln in lines if ln]
-    return "\n".join(lines)
+    joined = "\n".join(lines)
+    return strip_sponsor_boilerplate(joined)
+
+
+def _extract_keywords(text: str) -> set[str]:
+    words = re.findall(r"[A-Za-z]{4,}", text.lower())
+    return {w for w in words if w not in STOPWORDS}
+
+
+def extract_npr_ledger(npr_transcripts: list[str]) -> list[str]:
+    """Deterministically extract and deduplicate one-line NPR News Now story entries."""
+    candidate_segments: list[str] = []
+
+    for raw_text in npr_transcripts:
+        cleaned = strip_sponsor_boilerplate(raw_text)
+        # Split on reporter sign-offs or sentence groups that start a new story
+        parts = re.split(
+            r"(?:[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?,\s*NPR News(?:,\s*[A-Za-z\s]+)?\.|(?<=[.!?])\s+(?=(?:Meanwhile,|In [A-Z][a-z]+,|Officials |President |California|Russia|Ukraine|Great Britain|Emergency rooms|Mortgage rates|Wall Street|Stock|China|The National|The Federal|The Department|New restrictions|More than|A federal|A powerful|One of|At least|Imagine|2026 |Today marks|French President|EPA administrator)))",
+            cleaned,
+        )
+        for seg in parts:
+            seg = re.sub(r"\s+", " ", seg).strip()
+            if len(seg) < 50:
+                continue
+            # Take the core lead sentence(s) capped at ~220 chars for ledger compactness
+            sentences = re.split(r"(?<=[.!?])\s+", seg)
+            lead = " ".join(sentences[:2]).strip()
+            if len(lead) > 220:
+                lead = lead[:217].rsplit(" ", 1)[0] + "..."
+            candidate_segments.append(lead)
+
+    ledger: list[str] = []
+    ledger_keywords: list[set[str]] = []
+
+    for entry in candidate_segments:
+        kws = _extract_keywords(entry)
+        if len(kws) < 3:
+            continue
+        is_dup = False
+        for existing_kws in ledger_keywords:
+            overlap = len(kws & existing_kws)
+            denom = max(1, min(len(kws), len(existing_kws)))
+            if overlap / denom >= 0.55:
+                is_dup = True
+                break
+        if not is_dup:
+            ledger.append(entry)
+            ledger_keywords.append(kws)
+
+    log(f"NPR News Now ledger extracted: {len(ledger)} unique stories from {len(npr_transcripts)} transcripts.")
+    return ledger
 
 
 def _extract_feed_transcripts(feed_url: str) -> dict[str, list[tuple[str, str]]]:
@@ -215,7 +301,6 @@ def _load_manifest() -> dict:
     except Exception:
         return {"transcripts": {}, "scripts": {}}
 
-    # Migrate flat legacy manifest dicts into {"transcripts": ..., "scripts": ...}
     if isinstance(data, dict) and "transcripts" not in data and "scripts" not in data:
         return {"transcripts": data, "scripts": {}}
 
@@ -303,7 +388,7 @@ def save_script_to_cache(script_text: str, timestamp_slug: str, now_dt: datetime
         "words": len(script_text.split()),
     }
     _save_manifest(manifest)
-    log(f"Script output saved to cache: {script_file}")
+    log(f"Script output saved to cache: {script_file} ({len(script_text.split())} words)")
     return script_file
 
 
@@ -322,7 +407,7 @@ def _resolve_podcast_transcript(
     title = (entry.get("title") or "Untitled").strip()
 
     if txt_path.exists():
-        text = txt_path.read_text(encoding="utf-8")
+        text = strip_sponsor_boilerplate(txt_path.read_text(encoding="utf-8"))
         transcripts_meta[episode_key] = {
             "feed_url": feed_url,
             "title": title,
@@ -378,8 +463,14 @@ def _resolve_podcast_transcript(
     return None
 
 
-def collect_items(now_dt: datetime.datetime, genai_client: genai.Client | None = None) -> list[str]:
-    lines = []
+def collect_items(
+    now_dt: datetime.datetime,
+    genai_client: genai.Client | None = None,
+) -> tuple[list[str], list[str], int]:
+    """Returns (items, npr_news_now_transcripts, total_podcast_transcripts)."""
+    lines: list[str] = []
+    npr_transcripts: list[str] = []
+    total_podcast_transcripts = 0
     manifest = _load_manifest()
     transcripts_meta = manifest["transcripts"]
 
@@ -433,7 +524,10 @@ def collect_items(now_dt: datetime.datetime, genai_client: genai.Client | None =
                             if resolved:
                                 seen_episode_keys.add(ep_key)
                                 podcast_transcript_count += 1
+                                total_podcast_transcripts += 1
                                 transcript_text, mode = resolved
+                                if url == NPR_NEWS_NOW_URL:
+                                    npr_transcripts.append(transcript_text)
                                 detail = f"{detail} | Transcript ({mode}): {transcript_text[:MAX_TRANSCRIPT_CHARS]}"
                     else:
                         skipped_cap += 1
@@ -451,28 +545,108 @@ def collect_items(now_dt: datetime.datetime, genai_client: genai.Client | None =
             log(f"Warning: skipping feed {url} due to error: {exc}")
 
     _prune_cache(manifest, now_dt)
-    return lines
+    return lines, npr_transcripts, total_podcast_transcripts
 
 
-def summarize_for_audio(items: list[str], client: genai.Client) -> str:
+def compute_word_target(item_count: int, podcast_count: int, ledger_count: int) -> tuple[int, int]:
+    """Scale target word count dynamically when volume is high."""
+    if podcast_count > 6 or ledger_count >= 18:
+        return 2600, 3000
+    if item_count >= 25 or ledger_count >= 12:
+        return 2100, 2500
+    return 1800, 2100
+
+
+def summarize_for_audio(
+    items: list[str],
+    npr_ledger: list[str],
+    podcast_count: int,
+    client: genai.Client,
+) -> str:
     today_est = datetime.datetime.now(ZoneInfo("America/New_York")).strftime("%A, %B %d, %Y")
+    min_words, max_words = compute_word_target(len(items), podcast_count, len(npr_ledger))
+
+    ledger_block = ""
+    if npr_ledger:
+        numbered = "\n".join(f"{idx}. {line}" for idx, line in enumerate(npr_ledger, start=1))
+        ledger_block = (
+            "MANDATORY NPR_NEWS_NOW_LEDGER (cover EVERY numbered entry in at least one clear "
+            "spoken sentence, even when grouping related topics—do NOT omit closing items, "
+            "obituaries, science/tech, or international briefs):\n"
+            f"{numbered}\n\n"
+        )
+
     prompt = (
         f"Today is {today_est}. Open the briefing by greeting the listener with this exact day and date.\n\n"
-        "Write a concise 10 to 15 minute spoken news briefing (1800 to 2100 words) "
-        "Mention every unique npr news now headline "
-        "make sure here are no fillers, sponsors or repeats in the headlines "
-        "Keep the intro short and quick and match the speech cadence to traditional morning news outlets "
-        "from these recent items. Use natural spoken sentences only—no bullet points, "
-        "asterisks, markdown, URLs, or 'welcome back' filler. Group related items smoothly "
-        "and end with a brief sign-off.\n\n"
+        f"Write a spoken news briefing targeting {min_words} to {max_words} words. "
+        "Keep the intro short and quick and match the speech cadence to traditional morning news outlets. "
+        "Use natural spoken sentences only—no bullet points, asterisks, markdown, URLs, sponsors, "
+        "repeats, or 'welcome back' filler. Group related items smoothly and end with a brief sign-off.\n\n"
+        + ledger_block
+        + "SOURCE ITEMS:\n"
         + "\n".join(items)
     )
-    log(f"Sending {len(items)} items to {SUMMARY_MODEL} for script generation...")
+    log(
+        f"Sending {len(items)} items + {len(npr_ledger)} ledger entries to {SUMMARY_MODEL} "
+        f"(target={min_words}-{max_words} words)..."
+    )
     response = client.models.generate_content(
         model=SUMMARY_MODEL,
         contents=prompt,
     )
     return (response.text or "").strip()
+
+
+def verify_and_repair_coverage(
+    script_text: str,
+    npr_ledger: list[str],
+    client: genai.Client,
+) -> str:
+    """Cheap keyword/entity check against the ledger + one-shot repair if entries are missing."""
+    if not npr_ledger or not script_text:
+        return script_text
+
+    script_lower = script_text.lower()
+    script_words = set(re.findall(r"[a-z]{4,}", script_lower))
+    missing: list[str] = []
+
+    for idx, entry in enumerate(npr_ledger, start=1):
+        kws = _extract_keywords(entry)
+        if not kws:
+            continue
+        hits = len(kws & script_words)
+        ratio = hits / len(kws)
+        if hits < 2 and ratio < 0.35:
+            missing.append(f"{idx}. {entry}")
+
+    if not missing:
+        log(f"Coverage check passed: all {len(npr_ledger)} NPR News Now ledger entries matched.")
+        return script_text
+
+    log(f"Coverage check found {len(missing)} potentially missing ledger entries; running repair pass...")
+    repair_prompt = (
+        "The spoken news script below is missing a few required stories from the NPR News Now ledger. "
+        "Rewrite ONLY what is necessary by smoothly weaving each missing story into the script in "
+        "one natural spoken sentence each (no bullet points, markdown, URLs, or filler), keeping the "
+        "existing opening, tone, and sign-off intact.\n\n"
+        "MISSING STORIES TO ADD:\n"
+        + "\n".join(missing)
+        + "\n\nCURRENT SCRIPT:\n"
+        + script_text
+    )
+    try:
+        response = client.models.generate_content(
+            model=SUMMARY_MODEL,
+            contents=repair_prompt,
+        )
+        repaired = (response.text or "").strip()
+        if repaired and len(repaired.split()) >= len(script_text.split()):
+            log(f"Coverage repair applied ({len(script_text.split())} -> {len(repaired.split())} words).")
+            return repaired
+    except Exception as exc:
+        log(f"Warning: coverage repair call failed: {exc}")
+
+    return script_text
 
 
 def synthesize_mp3(script_text: str, out_file: Path) -> None:
@@ -599,16 +773,20 @@ def main() -> None:
     )
     client = genai.Client()
 
-    items = collect_items(now_dt, genai_client=client)
+    items, npr_transcripts, podcast_count = collect_items(now_dt, genai_client=client)
     if cache_only:
         log("Cache-only mode complete; skipping summarization, TTS, and RSS update.")
         return
 
     if not items:
         raise RuntimeError("No recent RSS items found.")
-    script_text = summarize_for_audio(items, client=client)
+
+    npr_ledger = extract_npr_ledger(npr_transcripts)
+    script_text = summarize_for_audio(items, npr_ledger, podcast_count, client=client)
     if not script_text:
         raise RuntimeError("Empty summary returned by Gemini.")
+
+    script_text = verify_and_repair_coverage(script_text, npr_ledger, client=client)
 
     timestamp_slug = now_dt.strftime("%Y-%m-%d-%H%M%S")
     save_script_to_cache(script_text, timestamp_slug, now_dt)
