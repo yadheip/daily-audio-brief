@@ -192,7 +192,7 @@
     "03dc149c726ff417": {
       "feed_url": "https://feed.podbean.com/dailyworldbrief/feed.xml",
       "title": "The Daily World Brief | DR Congo ceasefire opens vital window for Ebola aid amid conflict",
-      "cached_at": "2027-01-01T22:50:04.290160+00:00",
+      "cached_at": "2027-01-02T01:17:19.127709+00:00",
       "source_mode": "cache",
       "file": "03dc149c726ff417.txt"
     },
@@ -262,9 +262,30 @@
     "5d5d846c9f2dafb3": {
       "feed_url": "https://unbiasedheadlines.com/podcasts.rss",
       "title": "Unbiased Headlines Podcast Daily \u2013 Friday, January 1, 2027",
-      "cached_at": "2027-01-01T22:50:04.290160+00:00",
-      "source_mode": "audio-transcribed",
+      "cached_at": "2027-01-02T01:17:19.127709+00:00",
+      "source_mode": "cache",
       "file": "5d5d846c9f2dafb3.txt"
+    },
+    "bbde1e38a8e22ec3": {
+      "feed_url": "https://feeds.npr.org/500005/podcast.xml",
+      "title": "8pm ET, January 01 | The latest headlines from NPR",
+      "cached_at": "2027-01-02T01:17:19.127709+00:00",
+      "source_mode": "audio-transcribed",
+      "file": "bbde1e38a8e22ec3.txt"
+    },
+    "2f76d87c80241b42": {
+      "feed_url": "https://feeds.npr.org/500005/podcast.xml",
+      "title": "7pm ET, January 01 | The latest headlines from NPR",
+      "cached_at": "2027-01-02T01:17:19.127709+00:00",
+      "source_mode": "audio-transcribed",
+      "file": "2f76d87c80241b42.txt"
+    },
+    "66ab515c7dec9c4a": {
+      "feed_url": "https://feeds.npr.org/500005/podcast.xml",
+      "title": "6pm ET, January 01 | The latest headlines from NPR",
+      "cached_at": "2027-01-02T01:17:19.127709+00:00",
+      "source_mode": "audio-transcribed",
+      "file": "66ab515c7dec9c4a.txt"
     }
   },
   "scripts": {
